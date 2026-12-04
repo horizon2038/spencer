@@ -4,6 +4,8 @@ use fscommon::{BufStream, StreamSlice};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 
+mod fat;
+
 pub struct BuildImgArgs<'a> {
     pub img_path: &'a Utf8Path,
 
@@ -189,8 +191,10 @@ pub fn build_fat_img(args: &BuildImgArgs) -> Result<()> {
             write_file_from_host(&kernel_dir, "kernel.elf", args.kernel_elf_source_path)?;
         }
 
+        fs.stats().context("calculate FAT free space")?;
         fs.unmount().context("unmount FAT filesystem")?;
     }
+    finish_fat_volume(args.img_path, 0, image_size_bytes)?;
 
     if args.verbose {
         eprintln!("[img] created: {}", args.img_path);
@@ -281,8 +285,10 @@ fn build_x86_gpt_img(args: &BuildImgArgs, rootfs_path: &Utf8Path) -> Result<()> 
             write_file_from_host(&kernel_dir, "init.elf", args.init_elf_source_path)?;
             write_file_from_host(&kernel_dir, "kernel.elf", args.kernel_elf_source_path)?;
         }
+        fs.stats().context("calculate FAT free space")?;
         fs.unmount().context("unmount EFI system partition")?;
     }
+    finish_fat_volume(args.img_path, partition_start, partition_end)?;
 
     {
         let mut image = OpenOptions::new()
@@ -540,7 +546,9 @@ pub fn build_uboot_fat_img(args: &BuildUbootImgArgs) -> Result<()> {
         write_file_from_host(&kernel_dir, "init.elf", args.init_elf_source_path)?;
         write_file_from_host(&kernel_dir, "kernel.img", args.kernel_image_source_path)?;
     }
+    fs.stats().context("calculate FAT free space")?;
     fs.unmount().context("unmount FAT filesystem")?;
+    finish_fat_volume(args.img_path, partition_start, image_size_bytes)?;
 
     if args.verbose {
         eprintln!("[img] created U-Boot volume: {}", args.img_path);
@@ -644,8 +652,10 @@ pub fn build_rpi4b_img(args: &BuildRpi4bImgArgs) -> Result<()> {
             &args.firmware_boot_dir.join("overlays/disable-bt.dtbo"),
         )?;
     }
+    fs.stats().context("calculate FAT free space")?;
     fs.unmount()
         .context("unmount Raspberry Pi FAT boot filesystem")?;
+    finish_fat_volume(args.img_path, partition_start, image_size_bytes)?;
 
     if args.verbose {
         eprintln!("[img] created Raspberry Pi 4 image: {}", args.img_path);
@@ -761,6 +771,14 @@ fn crc32(bytes: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+fn finish_fat_volume(path: &Utf8Path, start: u64, end: u64) -> Result<()> {
+    let image = OpenOptions::new().read(true).write(true).open(path)?;
+    let partition = StreamSlice::new(image, start, end)?;
+    let mut volume = BufStream::new(partition);
+    fat::normalize_new_volume(&mut volume).context("normalize FAT directory entries")?;
+    volume.flush().context("flush FAT volume")
 }
 
 fn ensure_dir<'a, T: fatfs::ReadWriteSeek + 'a>(
